@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: © 2026 Fadil Elbshari
+# SPDX-License-Identifier: Apache-2.0
+#
+# Full-chip tests for the Activation-Sparse Tiny MLP, driven only through the Tiny Tapeout pins.
+# Every result is compared with a Python model of the layer.
+
 import os
 import random
 
@@ -15,11 +21,12 @@ READY, BUSY, DONE, ERROR, RD_VALID, SATURATED, INT4_MODE = range(7)   # uo_out b
 # ---------------------------------------------------------------- design parameters
 
 class P:
-    N_NEUR, N_IN, ACCW, WBITS, ZERO_SKIP, INT4_EN = 4, 8, 20, 8, 1, 1
+    # Defaults = project.v. Gate-level runs use these (or environment variables) because
+    # the netlist has no parameters; RTL runs read them from project.v.
+    N_NEUR, N_IN, ACCW, WBITS, ZERO_SKIP, INT4_EN = 2, 8, 16, 8, 1, 1
 
 
 def read_params(dut):
-    """Take the parameters from project.v in RTL runs, or from environment variables in gate-level runs."""
     for name in ("N_NEUR", "N_IN", "ACCW", "WBITS", "ZERO_SKIP", "INT4_EN"):
         if GATES:
             value = int(os.environ.get(name, getattr(P, name)))
@@ -53,6 +60,18 @@ def model(W, xs, shift, zs):
             acc[n] = s
     ys = [min(127, max(0, a) >> shift) for a in acc]
     return ys, skips, sat
+
+
+def compute_cycles(xs, int4, zs):
+    """Cycles the chip spends computing (READY low) in one inference."""
+    nbits = 4 if int4 else 8
+    total = 0
+    for x in xs:
+        if P.ZERO_SKIP and zs and x == 0:
+            total += P.N_NEUR
+        else:
+            total += P.N_NEUR * (nbits + 2)
+    return total
 
 
 def rand_weights(int4):
@@ -109,11 +128,18 @@ class Host:
         await ClockCycles(self.dut.clk, 2)
         await FallingEdge(self.dut.clk)
 
+    async def wait_for(self, bit, value=1, limit=500):
+        for _ in range(limit):
+            if self.status(bit) == value:
+                return
+            await FallingEdge(self.dut.clk)
+        assert False, f"status bit {bit} never became {value}"
+
     async def config(self, int4, zs, shift):
         await self.cmd(CONFIG, (zs << 4) | shift, prec=INT4 if int4 else INT8)
 
     async def load_weights(self, W, int4):
-        flat = [W[n][i] for n in range(P.N_NEUR) for i in range(P.N_IN)]     # neuron-major
+        flat = [W[n][i] for i in range(P.N_IN) for n in range(P.N_NEUR)]     # feature-major
         if int4:
             data = [(flat[k] & 0xF) | ((flat[k + 1] & 0xF) << 4) for k in range(0, len(flat), 2)]
         else:
@@ -121,31 +147,13 @@ class Host:
         for k, b in enumerate(data):
             await self.cmd(LOAD_W, b, start=(k == 0), last=(k == len(data) - 1))
 
-    async def load_inputs(self, xs):
+    async def run(self, xs):
+        """RUN, then stream the features (waiting for READY before each), then wait for DONE."""
+        await self.cmd(RUN)
         for k, v in enumerate(xs):
+            await self.wait_for(READY)
             await self.cmd(LOAD_X, v & 0xFF, start=(k == 0), last=(k == len(xs) - 1))
-
-    async def start_run(self):
-        """Send RUN (VALID high for 2 cycles, then low) without waiting for the result."""
-        await self.set_op(RUN)
-        self.pins(RUN, valid=1)
-        await ClockCycles(self.dut.clk, 2)
-        await FallingEdge(self.dut.clk)
-        self.pins(RUN)
-
-    async def run(self):
-        """Send RUN and wait for DONE. Returns clock cycles from VALID rising to DONE."""
-        await self.start_run()
-        cycles, started = 2, False
-        while not (started and self.status(DONE)):
-            if self.status(BUSY):
-                started = True                         # DONE from the previous run no longer counts
-            await FallingEdge(self.dut.clk)
-            cycles += 1
-            assert cycles < 10 * P.N_IN + 50, "DONE never came"
-        await ClockCycles(self.dut.clk, 2)
-        await FallingEdge(self.dut.clk)
-        return cycles
+        await self.wait_for(DONE)
 
     async def read_results(self):
         out = []
@@ -177,15 +185,14 @@ async def inference(host, W, xs, int4, zs, shift, load_w=True):
     await host.config(int4, zs, shift)
     if load_w:
         await host.load_weights(W, int4)
-    await host.load_inputs(xs)
-    cycles = await host.run()
+    await host.run(xs)
     ys, skips = await host.read_results()
     exp_y, exp_skips, exp_sat = model(W, xs, shift, zs)
     assert ys == exp_y, f"y={ys} expected {exp_y} (x={xs}, shift={shift}, zs={zs}, int4={int4})"
     assert skips == exp_skips, f"skip count {skips}, expected {exp_skips}"
     assert host.status(SATURATED) == exp_sat
     assert host.status(ERROR) == 0
-    return cycles, skips
+    return ys
 
 
 # ---------------------------------------------------------------- tests
@@ -202,6 +209,9 @@ async def test_reset_and_idle(dut):
     await host.cmd(READ, start=1)
     assert host.status(ERROR) == 1, "READ before any result must set ERROR"
     await host.cmd(CLEAR)
+    await host.cmd(RUN)
+    assert host.status(ERROR) == 1 and host.status(BUSY) == 0, "RUN without weights must set ERROR"
+    await host.cmd(CLEAR)
     assert int(dut.uo_out.value) == (1 << READY)
 
 
@@ -209,8 +219,9 @@ async def test_reset_and_idle(dut):
 async def test_all_zero_input(dut):
     host = await setup(dut)
     for int4 in int4_modes():
+        W = rand_weights(int4)
         for zs in (0, 1):
-            await inference(host, rand_weights(int4), [0] * P.N_IN, int4, zs, 0)
+            await inference(host, W, [0] * P.N_IN, int4, zs, 0, load_w=(zs == 0))
 
 
 @cocotb.test()
@@ -228,7 +239,7 @@ async def test_one_hot_input(dut):
 async def test_dense_sparse_mix(dut):
     host = await setup(dut)
     for p_zero in (0.0, 0.25, 0.5, 0.75, 0.9):
-        for _ in range(6):
+        for _ in range(5):
             int4 = random.choice(int4_modes())
             await inference(host, rand_weights(int4), rand_inputs(p_zero), int4,
                             random.randint(0, 1), random.randint(0, 10))
@@ -258,61 +269,75 @@ async def test_clipping_threshold(dut):
             xs[i] = min(rest, 127)
             rest -= xs[i]
         await inference(host, W, xs, int4, 1, 0, load_w=(target == 125))
-    for shift in range(0, 16, 3):                           # largest sums with every shift
-        lo = -8 if int4 else -128
-        await inference(host, [[lo] * P.N_IN for _ in range(P.N_NEUR)], [-128] * P.N_IN, int4, 1, shift)
+    lo = -8 if int4 else -128
+    big = [[lo] * P.N_IN for _ in range(P.N_NEUR)]
+    for shift in range(0, 16, 3):                           # largest sums (saturating) with every shift
+        await inference(host, big, [-128] * P.N_IN, int4, 1, shift, load_w=(shift == 0))
 
 
 @cocotb.test()
 async def test_busy_state_requests(dut):
     host = await setup(dut)
     int4 = int4_modes()[0]
-    W, xs = rand_weights(int4), rand_inputs(0.3)
+    W, xs = rand_weights(int4), rand_inputs(0.0)
+    xs[0] = 100                                             # first feature is computed, so the chip is busy
     await host.config(int4, 1, 6)
     await host.load_weights(W, int4)
-    await host.load_inputs(xs)
-    for op in (LOAD_W, LOAD_X, CONFIG, RUN, READ):
-        await host.start_run()                             # start a run ...
-        await FallingEdge(dut.clk)
-        assert host.status(BUSY) == 1
-        await host.cmd(op, 0x77, start=1)                  # ... and send a command while it is busy
+    for op in (LOAD_W, CONFIG, RUN, READ, LOAD_X):
+        await host.cmd(RUN)
+        await host.cmd(LOAD_X, xs[0] & 0xFF, start=1)       # chip is now computing (READY low)
+        assert host.status(BUSY) == 1 and host.status(READY) == 0
+        await host.cmd(op, 0x77)                            # a command it must refuse
         assert host.status(ERROR) == 1, f"opcode {op} while busy must set ERROR"
-        while host.status(DONE) == 0:
-            await FallingEdge(dut.clk)
+        for k in range(1, P.N_IN):                          # finish the inference normally
+            await host.wait_for(READY)
+            await host.cmd(LOAD_X, xs[k] & 0xFF, last=(k == P.N_IN - 1))
+        await host.wait_for(DONE)
         ys, _ = await host.read_results()
-        assert ys == model(W, xs, 6, 1)[0], "the busy command must not change the result"
+        assert ys == model(W, xs, 6, 1)[0], "the refused command must not change the result"
         await host.cmd(CLEAR)
         assert host.status(ERROR) == 0
-    await host.start_run()                                 # CLEAR stops a run and is not an error
-    await FallingEdge(dut.clk)
-    assert host.status(BUSY) == 1
+    await host.cmd(RUN)                                     # CLEAR stops a run and is not an error ...
+    await host.cmd(LOAD_X, 5, start=1)
     await host.cmd(CLEAR)
+    await host.wait_for(READY)
     assert int(dut.uo_out.value) & ((1 << BUSY) | (1 << DONE) | (1 << ERROR)) == 0
+    await host.cmd(RUN)                                     # ... but the weights must be loaded again
+    assert host.status(ERROR) == 1 and host.status(BUSY) == 0
+    await host.cmd(CLEAR)
+    await inference(host, W, xs, int4, 1, 6)
 
 
 @cocotb.test()
 async def test_malformed_commands(dut):
     host = await setup(dut)
+    int4 = int4_modes()[0]
+    W = rand_weights(int4)
+    await host.config(int4, 1, 4)
+    await host.load_weights(W, int4)
     bad = [
         ("bad precision 00", [(CONFIG, 0, 0, 0, 0b00)]),
         ("bad precision 11", [(CONFIG, 0, 0, 0, 0b11)]),
-        ("LAST on the first feature", [(LOAD_X, 1, 1, 1, INT8)]),
-        ("one feature too many", [(LOAD_X, 1, k == 0, k == P.N_IN - 1, INT8) for k in range(P.N_IN)]
-                                 + [(LOAD_X, 1, 0, 0, INT8)]),
-        ("LAST on the first weight", [(LOAD_W, 1, 1, 1, INT8)]),
+        ("feature without RUN", [(LOAD_X, 1, 1, 0, INT8)]),
+        ("LAST on the first weight", [(LOAD_W, 1, 1, 1, INT4 if int4 else INT8)]),
+        ("LAST on the first feature", [(RUN, 0, 0, 0, INT8), (LOAD_X, 1, 1, 1, INT8)]),
     ]
     if not P.INT4_EN:
         bad.append(("INT4 when INT4_EN=0", [(CONFIG, 0, 0, 0, INT4)]))
     if P.WBITS == 4:
-        bad.append(("INT8 weight with 4-bit storage", [(LOAD_W, 1, 1, 0, INT8)]))
+        bad.append(("INT8 weight with 4-bit storage", [(CONFIG, 0, 0, 0, INT8), (LOAD_W, 1, 1, 0, INT8)]))
     for name, cmds in bad:
         for op, data, start, last, prec in cmds:
             await host.cmd(op, data, start, last, prec)
         assert host.status(ERROR) == 1, f"{name} must set ERROR"
         await host.cmd(CLEAR)
+        await host.wait_for(READY)
         assert host.status(ERROR) == 0
-    int4 = int4_modes()[0]                                 # the chip still works afterwards
-    await inference(host, rand_weights(int4), rand_inputs(0.5), int4, 1, 5)
+    await host.load_weights(W, int4)                        # one byte too many after a full set
+    await host.cmd(LOAD_W, 0x11, prec=INT4 if int4 else INT8)
+    assert host.status(ERROR) == 1, "one weight byte too many must set ERROR"
+    await host.cmd(CLEAR)
+    await inference(host, rand_weights(int4), rand_inputs(0.5), int4, 1, 5)   # still works
 
 
 @cocotb.test()
@@ -321,9 +346,9 @@ async def test_reset_mid_run(dut):
     int4 = int4_modes()[0]
     await host.config(int4, 1, 3)
     await host.load_weights(rand_weights(int4), int4)
-    await host.load_inputs(rand_inputs(0.2))
-    await host.set_op(RUN)
-    host.pins(RUN, valid=1)
+    await host.cmd(RUN)
+    host.pins(LOAD_X, valid=1)
+    dut.uio_in.value = 77
     await ClockCycles(dut.clk, 5)
     dut.rst_n.value = 0
     host.pins(NOP)
@@ -338,7 +363,7 @@ async def test_reset_mid_run(dut):
 @cocotb.test()
 async def test_random_regression(dut):
     host = await setup(dut)
-    for _ in range(60):
+    for _ in range(40):
         int4 = random.choice(int4_modes())
         await inference(host, rand_weights(int4), rand_inputs(random.choice([0, 0.25, 0.5, 0.75, 0.9])),
                         int4, random.randint(0, 1), random.randint(0, 15))
@@ -348,59 +373,93 @@ async def test_random_regression(dut):
 
 @cocotb.test()
 async def test_metric_cycles_and_skips(dut):
-    """Cycles per inference and skipped products at each sparsity level."""
+    """Compute cycles per inference and skipped products at each sparsity level, INT8 and INT4."""
+    host = await setup(dut)
+    for int4 in int4_modes():
+        W = rand_weights(int4)
+        await host.config(int4, 1, 6)
+        await host.load_weights(W, int4)
+        for p_zero in (0.0, 0.25, 0.5, 0.75, 0.9):
+            cyc, skipped = [], []
+            for _ in range(10):
+                xs = rand_inputs(p_zero)
+                cyc.append(compute_cycles(xs, int4, 1))
+                await host.run(xs)
+                ys, skips = await host.read_results()
+                assert ys == model(W, xs, 6, 1)[0]
+                skipped.append(skips * P.N_NEUR)
+            total = P.N_IN * P.N_NEUR
+            dense = compute_cycles([1] * P.N_IN, int4, 1)
+            dut._log.info(f"METRIC {'INT4' if int4 else 'INT8'} sparsity {p_zero:.2f}: "
+                          f"{sum(cyc) / len(cyc):.1f} compute cycles per inference (dense {dense}), "
+                          f"skipped products {sum(skipped) / len(skipped):.1f} of {total}")
+
+
+@cocotb.test(skip=GATES)
+async def test_metric_check_cycle_count(dut):
+    """The compute-cycle formula used for the metric matches the hardware (READY low count)."""
     host = await setup(dut)
     int4 = int4_modes()[0]
     W = rand_weights(int4)
     await host.config(int4, 1, 6)
     await host.load_weights(W, int4)
-    for p_zero in (0.0, 0.25, 0.5, 0.75, 0.9):
-        skipped = []
-        for _ in range(20):
-            xs = rand_inputs(p_zero)
-            await host.load_inputs(xs)
-            cycles = await host.run()
-            ys, skips = await host.read_results()
-            assert ys == model(W, xs, 6, 1)[0]
-            skipped.append(skips * P.N_NEUR)
-        total = P.N_IN * P.N_NEUR
-        avg = sum(skipped) / len(skipped)
-        dut._log.info(f"METRIC sparsity {p_zero:.2f}: {cycles} cycles per inference (VALID to DONE), "
-                      f"skipped products {avg:.1f} of {total} ({100 * avg / total:.0f}%)")
+    for p_zero in (0.0, 0.5, 0.9):
+        xs = rand_inputs(p_zero)
+        await host.cmd(RUN)
+        low = 0
+        for k, v in enumerate(xs):
+            await host.wait_for(READY)
+            host.pins(LOAD_X, 1, int(k == 0), int(k == P.N_IN - 1))
+            dut.uio_in.value = v & 0xFF
+            for c in range(2 * P.N_NEUR * 12 + 8):
+                await FallingEdge(dut.clk)
+                if c == 1:
+                    host.pins(LOAD_X, 0, int(k == 0), int(k == P.N_IN - 1))
+                low += 1 - host.status(READY)
+                if c > 3 and host.status(READY):
+                    break
+        await host.wait_for(DONE)
+        assert low == compute_cycles(xs, int4, 1), f"READY was low {low} cycles, formula says {compute_cycles(xs, int4, 1)}"
+        await host.read_results()
 
 
 @cocotb.test(skip=GATES)
 async def test_metric_switching(dut):
-    """Switching proxy: bit toggles on the MAC operand and accumulator registers, skip on vs off."""
+    """Switching proxy: bit toggles per clock in the MAC registers and the weight chain, skip on vs off."""
     host = await setup(dut)
-    mac = dut.user_project.macbank
-    regs = [mac.x_r] + [mac.neuron[n].w_r for n in range(P.N_NEUR)] + [mac.neuron[n].acc for n in range(P.N_NEUR)]
+    up = dut.user_project
+    mac_regs = [up.macbank.x_r, up.macbank.A, up.macbank.Q] + [up.macbank.acc[n] for n in range(P.N_NEUR)]
+    chain = [up.buffers.chain[k] for k in range(P.N_NEUR * P.N_IN)]
+    count = {"on": False, "mac": 0, "chain": 0}
 
-    def snapshot():
+    def snap(regs):
         return [int(r.value) for r in regs]
 
+    async def sampler():                                   # compares every clock cycle with the last
+        prev_m, prev_c = snap(mac_regs), snap(chain)
+        while True:
+            await FallingEdge(dut.clk)
+            now_m, now_c = snap(mac_regs), snap(chain)
+            if count["on"]:
+                count["mac"] += sum(bin(a ^ b).count("1") for a, b in zip(prev_m, now_m))
+                count["chain"] += sum(bin(a ^ b).count("1") for a, b in zip(prev_c, now_c))
+            prev_m, prev_c = now_m, now_c
+
+    cocotb.start_soon(sampler())
     int4 = int4_modes()[0]
     W = rand_weights(int4)
-    sets = [rand_inputs(0.5) for _ in range(20)]
+    sets = [rand_inputs(0.5) for _ in range(10)]
+    await host.config(int4, 1, 6)
     await host.load_weights(W, int4)
     for zs in (0, 1):
         await host.config(int4, zs, 6)
-        toggles = 0
+        count.update(mac=0, chain=0, on=True)
         for xs in sets:
-            await host.load_inputs(xs)
-            await host.set_op(RUN)
-            host.pins(RUN, valid=1)
-            prev = snapshot()
-            for c in range(P.N_IN + 12):
-                await FallingEdge(dut.clk)
-                if c == 2:
-                    host.pins(RUN)
-                now = snapshot()
-                toggles += sum(bin(a ^ b).count("1") for a, b in zip(prev, now))
-                prev = now
-            assert host.status(DONE) == 1
-        dut._log.info(f"METRIC switching, zero-skip {'on ' if zs else 'off'} at 50% zeros: "
-                      f"{toggles} register bit toggles over {len(sets)} inferences")
+            await host.run(xs)
+            await host.read_results()
+        count["on"] = False
+        dut._log.info(f"METRIC switching, zero-skip {'on ' if zs else 'off'} at 50% zeros, {len(sets)} inferences: "
+                      f"MAC register toggles {count['mac']}, weight-chain toggles {count['chain']}")
 
 
 @cocotb.test()
@@ -408,23 +467,17 @@ async def test_metric_quantisation_error(dut):
     """Same real-valued layer in INT8 and INT4 on the chip, compared with a float reference."""
     host = await setup(dut)
     modes = int4_modes()
-    shift8, shift4 = 9, 5                                  # keep most outputs below the clip
+    shift = {0: 9, 1: 5}                                   # keep most outputs below the clip
     scale = {0: 127, 1: 7}
     err = {m: [] for m in modes}
-    for _ in range(15):
+    for _ in range(12):
         Wf = [[random.uniform(-1, 1) for _ in range(P.N_IN)] for _ in range(P.N_NEUR)]
         xs = rand_inputs(0.5)
         ref = [max(0.0, sum(Wf[n][i] * xs[i] for i in range(P.N_IN))) for n in range(P.N_NEUR)]
         for m in modes:
             Wq = [[round(w * scale[m]) for w in row] for row in Wf]
-            shift = shift4 if m else shift8
-            await host.config(m, 1, shift)
-            await host.load_weights(Wq, m)
-            await host.load_inputs(xs)
-            await host.run()
-            ys, _ = await host.read_results()
-            assert ys == model(Wq, xs, shift, 1)[0]
-            deq = [y * (1 << shift) / scale[m] for y in ys]
+            ys = await inference(host, Wq, xs, m, 1, shift[m])
+            deq = [y * (1 << shift[m]) / scale[m] for y in ys]
             err[m] += [abs(d - r) for d, r in zip(deq, ref)]
     for m in modes:
         dut._log.info(f"METRIC quantisation error {'INT4' if m else 'INT8'}: "

@@ -9,42 +9,55 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-This design is a small programmable dense neural-network layer: 4 neurons, each with 8 inputs. Each neuron computes
+This design is a small programmable dense neural-network layer: 2 neurons, each with 8 inputs. Each neuron computes
 
 y[n] = clip( max(0, sum_i W[n][i] * x[i]) >> shift , 0, 127 )
 
 that is, a signed multiply-accumulate, followed by ReLU, a right-shift requantisation and clipping to 7 bits.
 
-**Activation-zero skipping.** When the current feature x[i] is zero, the MAC operand registers are held and the
-accumulators are not updated, so the multipliers and adders do not toggle for that product. A counter records how
-many products were skipped. The result is identical to the dense computation; only switching activity is reduced.
+**Activation-zero skipping.** Features are streamed in one byte at a time. When a feature x[i] is zero, the chip
+does not multiply it: the multiplier's input register is not loaded and the accumulators are not written, so the
+datapath does not switch, and the feature takes 2 cycles instead of 20 (INT8) or 12 (INT4). A counter reports how
+many features were skipped. The result is identical to the dense computation.
 
-**Precision modes.** Weights are stored internally as signed 8-bit values. In INT8 mode each loaded byte is one
-weight. In INT4 mode each byte carries two signed 4-bit weights (low nibble first), which are sign-extended on load.
+**Precision modes.** Weights are stored as signed 8-bit values. In INT8 mode each weight byte is one weight. In INT4
+mode each byte carries two signed 4-bit weights (low nibble first, sign-extended on load), and each product takes
+4 multiplier steps instead of 8.
 
-**Datapath.** Features are broadcast to all neurons one per cycle through a 3-stage pipeline (operand register,
-8x8 signed multiply, saturating 20-bit accumulate). One inference takes about N_IN + 4 cycles.
+**Datapath (sized for one GF180 tile).**
 
-**Controlled baseline.** The same RTL with `ZERO_SKIP=0` and `INT4_EN=0` gives a plain INT8 dense layer for
-area/activity comparison.
+- One shared serial shift-add multiplier for both neurons: one weight bit per cycle
+  (a 9-bit add/subtract on a 17-bit product register).
+- One saturating 16-bit accumulator per neuron.
+- Weights are held in a circular shift chain in the order they are used, so no address decoder or read
+  multiplexer is needed. One inference rotates the chain exactly once round.
+- The output stage (ReLU, shift, clip) is worked out when a result is read.
+
+Compute time per inference: 2 x (8 + 2) = 20 cycles per non-zero feature in INT8, 2 x (4 + 2) = 12 in INT4,
+2 per skipped feature (160 / 96 cycles when no feature is zero).
+
+**Controlled baseline.** The same RTL with `ZERO_SKIP=0` and `INT4_EN=0` gives a plain INT8 layer for comparison.
 
 ### Pin usage
 
 | Pins | Function |
 |---|---|
 | `ui_in[7:5]` | Opcode |
-| `ui_in[4:3]` | Precision: `01` = INT4, `10` = INT8 (`00`/`11` raise an error) |
-| `ui_in[2]` | VALID (byte strobe, accepted on rising edge) |
-| `ui_in[1]` | LAST (marks the final byte of a load) |
-| `ui_in[0]` | START (resets the load/read pointer) |
-| `uio[7:0]` | Data bus: host writes bytes; chip drives read data in READ/DIAG only |
-| `uo_out[0]` | READY |
-| `uo_out[1]` | BUSY |
-| `uo_out[2]` | DONE |
+| `ui_in[4:3]` | Precision for CONFIG: `01` = INT4, `10` = INT8 (`00`/`11` raise an error) |
+| `ui_in[2]` | VALID: one command per rising edge |
+| `ui_in[1]` | LAST: marks the final weight byte / final feature |
+| `ui_in[0]` | START: marks the first weight byte / first result byte to read |
+| `uio[7:0]` | Data bus: host writes bytes; the chip drives it only while the opcode is READ or DIAG |
+| `uo_out[0]` | READY: a command (or the next feature) can be sent now |
+| `uo_out[1]` | BUSY: an inference is in progress |
+| `uo_out[2]` | DONE: results are ready to read |
 | `uo_out[3]` | ERROR (sticky until CLEAR) |
-| `uo_out[4]` | RD_VALID |
-| `uo_out[5]` | SATURATED (an accumulator saturated) |
+| `uo_out[4]` | RD_VALID: the byte on `uio_out` is a valid result |
+| `uo_out[5]` | SATURATED: an accumulator hit its limit |
 | `uo_out[6]` | INT4 mode active |
+
+The opcode, flags and data are read from the pins at the VALID edge, so the host keeps them steady while VALID
+is high (hold VALID high for 2 cycles, then low for at least 2).
 
 ### Opcodes
 
@@ -52,31 +65,33 @@ area/activity comparison.
 |---|---|---|
 | `000` | NOP | No operation |
 | `001` | CONFIG | `uio_in[3:0]` = output shift, `uio_in[4]` = zero-skip enable; precision from `ui_in[4:3]` |
-| `010` | LOAD_W | Weight bytes, neuron-major order (W[0][0..7], W[1][0..7], ...) |
-| `011` | LOAD_X | Feature bytes x[0..7], signed INT8 |
-| `100` | RUN | Start one inference |
-| `101` | READ | Each VALID returns the next byte: y[0..3], skip count, cycle count |
-| `110` | CLEAR | Clear accumulators, outputs, flags and pointers (weights/features kept) |
-| `111` | DIAG | Drives fixed ID byte `0xA5` on `uio_out` |
+| `010` | LOAD_W | Weight bytes, feature-major order: W[0][0], W[1][0], W[0][1], W[1][1], ... (START on the first, LAST on the last) |
+| `011` | LOAD_X | One feature byte (signed INT8), only while an inference is waiting for it (READY high) |
+| `100` | RUN | Start an inference (needs a complete set of weights) |
+| `101` | READ | Each VALID puts the next byte on `uio_out`: y[0], y[1], then the skip count. START goes back to y[0] |
+| `110` | CLEAR | Clear results and flags. If an inference is running it is stopped, and the weights must be loaded again |
+| `111` | DIAG | Drives the fixed ID byte `0xA5` on `uio_out` |
 
-ERROR is set by: a command other than READ/DIAG/NOP while busy, loading past the end of a buffer, LAST on the
-wrong byte, an invalid precision code, or READ before DONE.
+ERROR is set by: RUN while busy or without a full set of weights, CONFIG or LOAD_W while busy, a feature byte when
+the chip is not waiting for one, LAST on the wrong feature, a bad weight load (too many bytes, LAST on the wrong
+byte), an invalid precision code, or READ before DONE. After reset the weights must be loaded again.
 
 ## How to test
 
-1. Reset the design (`rst_n` low for a few cycles), keep `uio_oe` released by the host.
-2. Send `CONFIG` with the desired shift and zero-skip enable, and the precision on `ui_in[4:3]`.
-3. Send `LOAD_W` with START on the first byte and LAST on the final byte, one byte per VALID pulse
-   (hold VALID high 2 cycles, low 2 cycles).
-4. Send `LOAD_X` the same way with the 8 feature bytes.
-5. Send `RUN` and wait for DONE (`uo_out[2]`).
-6. Stop driving `uio`, select `READ` (START on the first pulse) and pulse VALID to read y[0..3], then the skip
-   count and cycle count from `uio_out`. Wait 2 cycles after leaving READ before driving `uio` again.
+1. Reset the design (`rst_n` low for a few cycles). The host does not drive `uio` while the opcode is READ or DIAG.
+2. Send `CONFIG` with the shift and zero-skip enable on `uio_in`, and the precision on `ui_in[4:3]`.
+3. Send the weights with `LOAD_W`, one byte per VALID pulse, in feature-major order (START on the first, LAST on
+   the last): 16 bytes in INT8 mode or 8 bytes in INT4 mode.
+4. Send `RUN`.
+5. For each of the 8 features: wait for READY (`uo_out[0]`), then send it with `LOAD_X` (LAST on the eighth).
+6. Wait for DONE (`uo_out[2]`).
+7. Stop driving `uio`, select `READ` and pulse VALID three times (START on the first) to read y[0], y[1] and the
+   skip count from `uio_out`. Wait 2 cycles after leaving READ before driving `uio` again.
 
 Quick sanity check: select `DIAG` and confirm `uio_out` reads `0xA5`.
 
-The cocotb testbench in `test/` checks the outputs against a Python golden model for random dense and sparse
-inputs in both precision modes, plus the corner cases listed in the project specification.
+The cocotb testbench in `test/` checks every result against a Python model of the layer, for all-zero, one-hot,
+dense/sparse, sign and clipping cases in both precision modes, plus busy-state and malformed commands.
 
 ## External hardware
 

@@ -3,7 +3,7 @@ project:
   title:        "Activation-Sparse Tiny MLP"      # Project title
   author:       "Fadil"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "4-neuron x 8-input INT8/INT4 dense layer with ReLU/clip and zero-activation skip gating"      # One line description of what your project does
+  description:  "2-neuron x 8-input INT8/INT4 dense layer: shared serial MAC, ReLU/clip and zero-activation skip gating"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -43,7 +43,7 @@ pinout:
   uo[3]: "ERROR"
   uo[4]: "RD_VALID"
   uo[5]: "SATURATED"
-  uo[6]: "INT4_M  ODE"
+  uo[6]: "INT4_MODE"
   uo[7]: ""
 
   # Bidirectional pins

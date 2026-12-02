@@ -6,6 +6,8 @@
 `default_nettype none
 
 // Activation-Sparse Tiny MLP: top level.
+// No logic here: it only connects the four modules and sets the parameters.
+// Change the localparams below for the sweep and the baseline.
 
 module tt_um_fadil_sparse_mlp (
     input  wire [7:0] ui_in,    // Dedicated inputs
@@ -19,9 +21,9 @@ module tt_um_fadil_sparse_mlp (
 );
 
     // ---------------- design parameters ----------------
-    localparam N_NEUR    = 4;    // neurons: 2 or 4
-    localparam N_IN      = 8;    // inputs per neuron: 8 or 16
-    localparam ACCW      = 20;   // accumulator width: 16 or 20
+    localparam N_NEUR    = 2;    // neurons: 2 or 4
+    localparam N_IN      = 8;    // features per inference: 8 or 16
+    localparam ACCW      = 16;   // accumulator width: 16 or 20
     localparam WBITS     = 8;    // stored weight width: 8, or 4 (INT4 only)
     localparam ZERO_SKIP = 1;    // 0 = baseline: no skip gating
     localparam INT4_EN   = 1;    // 0 = baseline: INT8 only
@@ -29,25 +31,26 @@ module tt_um_fadil_sparse_mlp (
     // ---------------- wires between the modules ----------------
     // mlp_io -> others
     wire [7:0]                data;
-    wire                      load_w, load_x, start, last;
+    wire                      start, last;
+    wire                      load_w, load_x, run, clear, write_cmd, read_cmd, io_err;
     wire                      int4_mode, zero_skip_en;
     wire [3:0]                shift;
-    wire                      run, clear, write_cmd, read_cmd, io_err;
+    wire [$clog2(N_NEUR)-1:0] rd_sel;
 
     // mlp_buffers -> others
-    wire [7:0]                x;
-    wire [N_NEUR*8-1:0]       w_col;
-    wire                      buf_err;
+    wire [7:0]                w_head;
+    wire                      w_full, buf_err;
 
     // mlp_ctrl -> others
-    wire [$clog2(N_IN)-1:0]   idx;
-    wire                      mac_clear, step, finish;
-    wire                      busy, done, error;
+    wire                      rotate, invalidate;
+    wire                      mac_clear, take_x, prod_start, bit_step, bit_last, acc_add, skip_inc;
+    wire [$clog2(N_NEUR)-1:0] n;
+    wire                      busy, ready, done, error;
 
     // mlp_macbank -> others
-    wire [N_NEUR*8-1:0]       y;
+    wire [7:0]                y_byte;
     wire [$clog2(N_IN+1)-1:0] skip_cnt;
-    wire                      saturated, mac_done;
+    wire                      saturated;
 
     // ---------------- the four modules ----------------
     mlp_io #(
@@ -63,24 +66,26 @@ module tt_um_fadil_sparse_mlp (
         .uio_out     (uio_out),
         .uio_oe      (uio_oe),
         .data        (data),
-        .load_w      (load_w),
-        .load_x      (load_x),
         .start       (start),
         .last        (last),
-        .int4_mode   (int4_mode),
-        .zero_skip_en(zero_skip_en),
-        .shift       (shift),
+        .load_w      (load_w),
+        .load_x      (load_x),
         .run         (run),
         .clear       (clear),
         .write_cmd   (write_cmd),
         .read_cmd    (read_cmd),
         .err         (io_err),
+        .int4_mode   (int4_mode),
+        .zero_skip_en(zero_skip_en),
+        .shift       (shift),
+        .rd_sel      (rd_sel),
+        .y_byte      (y_byte),
+        .skip_cnt    (skip_cnt),
         .busy        (busy),
+        .ready       (ready),
         .done        (done),
         .error       (error),
-        .saturated   (saturated),
-        .y           (y),
-        .skip_cnt    (skip_cnt)
+        .saturated   (saturated)
     );
 
     mlp_buffers #(
@@ -89,59 +94,77 @@ module tt_um_fadil_sparse_mlp (
         .INT4_EN(INT4_EN),
         .WBITS  (WBITS)
     ) buffers (
-        .clk      (clk),
-        .rst_n    (rst_n),
-        .data     (data),
-        .load_w   (load_w),
-        .load_x   (load_x),
-        .start    (start),
-        .last     (last),
-        .int4_mode(int4_mode),
-        .idx      (idx),
-        .x_out    (x),
-        .w_col    (w_col),
-        .err      (buf_err)
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .data      (data),
+        .load_w    (load_w),
+        .start     (start),
+        .last      (last),
+        .int4_mode (int4_mode),
+        .rotate    (rotate),
+        .invalidate(invalidate),
+        .w_head    (w_head),
+        .full      (w_full),
+        .err       (buf_err)
     );
 
     mlp_ctrl #(
-        .N_IN(N_IN)
+        .N_NEUR   (N_NEUR),
+        .N_IN     (N_IN),
+        .ZERO_SKIP(ZERO_SKIP)
     ) ctrl (
-        .clk      (clk),
-        .rst_n    (rst_n),
-        .run      (run),
-        .clear    (clear),
-        .write_cmd(write_cmd),
-        .read_cmd (read_cmd),
-        .ext_err  (io_err || buf_err),
-        .mac_done (mac_done),
-        .idx      (idx),
-        .mac_clear(mac_clear),
-        .step     (step),
-        .finish   (finish),
-        .busy     (busy),
-        .done     (done),
-        .error    (error)
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .run         (run),
+        .clear       (clear),
+        .write_cmd   (write_cmd),
+        .load_x      (load_x),
+        .read_cmd    (read_cmd),
+        .ext_err     (io_err || buf_err),
+        .last        (last),
+        .x_zero      (data == 8'd0),
+        .zero_skip_en(zero_skip_en),
+        .int4_mode   (int4_mode),
+        .w_full      (w_full),
+        .rotate      (rotate),
+        .invalidate  (invalidate),
+        .mac_clear   (mac_clear),
+        .take_x      (take_x),
+        .prod_start  (prod_start),
+        .bit_step    (bit_step),
+        .bit_last    (bit_last),
+        .acc_add     (acc_add),
+        .skip_inc    (skip_inc),
+        .n           (n),
+        .busy        (busy),
+        .ready       (ready),
+        .done        (done),
+        .error       (error)
     );
 
     mlp_macbank #(
-        .N_NEUR   (N_NEUR),
-        .N_IN     (N_IN),
-        .ACCW     (ACCW),
-        .ZERO_SKIP(ZERO_SKIP)
+        .N_NEUR(N_NEUR),
+        .N_IN  (N_IN),
+        .ACCW  (ACCW)
     ) macbank (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .clear       (mac_clear),
-        .step        (step),
-        .finish      (finish),
-        .zero_skip_en(zero_skip_en),
-        .shift       (shift),
-        .x           (x),
-        .w_col       (w_col),
-        .y           (y),
-        .skip_cnt    (skip_cnt),
-        .saturated   (saturated),
-        .done        (mac_done)
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .clear     (mac_clear),
+        .take_x    (take_x),
+        .prod_start(prod_start),
+        .bit_step  (bit_step),
+        .bit_last  (bit_last),
+        .acc_add   (acc_add),
+        .skip_inc  (skip_inc),
+        .n_sel     (n),
+        .int4_mode (int4_mode),
+        .x_in      (data),
+        .w_in      (w_head),
+        .shift     (shift),
+        .rd_sel    (rd_sel),
+        .y_byte    (y_byte),
+        .skip_cnt  (skip_cnt),
+        .saturated (saturated)
     );
 
     // List all unused inputs to prevent warnings
