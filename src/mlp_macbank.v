@@ -1,3 +1,5 @@
+`default_nettype none
+
 module mlp_macbank
     #(    
         parameter N_NEUR    = 4,    // number of neurons
