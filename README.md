@@ -28,16 +28,6 @@ That is a signed multiply-accumulate, then ReLU, a right-shift requantisation an
 
 ## Architecture
 
-```
-ui_in, uio_in ─► mlp_io ─(byte + command pulses)─► mlp_buffers ─(x[i], w[0..N-1][i])─► mlp_macbank
-                   │                                    ▲                                   │
-                   └─(commands)─► mlp_ctrl ─(idx i)─────┘                                   │
-                                      └─(clear / step / finish)──────────────────────────────►│
-uo_out, uio_out ◄─ mlp_io ◄─(busy, done, error)── mlp_ctrl ◄─(done)──────────────────────────┘
-                     ▲
-                     └──────────────(y[0..N-1], skip count, saturated)── mlp_macbank
-```
-
 | File | Role | Status |
 |---|---|---|
 | `src/mlp_macbank.v` | `N_NEUR` parallel MACs: 2-stage pipeline (operand registers → multiply + saturating accumulate), zero-skip, skip counter, ReLU/shift/clip | Done, unit-tested |
