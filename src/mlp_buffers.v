@@ -25,11 +25,11 @@ module mlp_buffers
         output reg err                      // 1-cycle pulse: bad load
     );
 
-    localparam N_W = N_NEUR * N_IN;              // number of weights
-    localparam PW  = $clog2(N_W + 1);            // weight pointer width (counts 0..N_W)
-    localparam PX  = $clog2(N_IN + 1);           // feature pointer width (counts 0..N_IN)
-    localparam AW  = $clog2(N_W);                // weight address width
-    localparam AX  = $clog2(N_IN);               // feature address width
+    localparam N_W = N_NEUR * N_IN; // number of weights
+    localparam PW  = 6;             // weight pointer width (counts 0..N_W)
+    localparam PX  = 4;             // feature pointer width (counts 0..N_IN)
+    localparam AW  = 5;             // weight address width
+    localparam AX  = 3;             // feature address width
 
     localparam [PW-1:0] W_ZERO = 0;
     localparam [PW-1:0] W_ONE  = 1;

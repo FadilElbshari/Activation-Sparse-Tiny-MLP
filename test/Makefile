@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v mlp_macbank.v mlp_buffers.v
+PROJECT_SOURCES = project.v mlp_macbank.v mlp_buffers.v mlp_ctrl.v mlp_io.v
 
 ifneq ($(GATES),yes)
 
