@@ -17,7 +17,7 @@ module mlp_ctrl
         input  wire                    mac_done,   // y is valid
 
         // to mlp_buffers and mlp_macbank
-        output reg  [3:0] idx,        // which input is being processed
+        output reg  [2:0] idx,        // which input is being processed
         output wire                    mac_clear,  // clear the macbank
         output wire                    step,       // process input idx
         output wire                    finish,     // compute y
