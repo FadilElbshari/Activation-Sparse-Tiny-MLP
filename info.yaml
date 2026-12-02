@@ -43,7 +43,7 @@ pinout:
   uo[3]: "ERROR"
   uo[4]: "RD_VALID"
   uo[5]: "SATURATED"
-  uo[6]: "INT4_MODE"
+  uo[6]: "INT4_M  ODE"
   uo[7]: ""
 
   # Bidirectional pins
