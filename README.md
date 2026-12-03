@@ -76,7 +76,6 @@ src/          RTL and LibreLane config (config.json)
 test/         cocotb testbenches, tb.v wrapper, Makefile
 docs/info.md  datasheet
 info.yaml     Tiny Tapeout project info (top module, source files, pinout, clock)
-scripts/      run_sweep.sh (sweep: lint, tests, area) and collect_results.py (numbers from a LibreLane run)
 tt/           tt-support-tools (local clone, not committed)
 ```
 
@@ -95,8 +94,6 @@ make -B TOPLEVEL=mlp_io COCOTB_TEST_MODULES=test_io
 
 The first command runs the 14 full-chip tests through the Tiny Tapeout pins; the others run the unit tests (44 tests in total). The full-chip test reads the parameters from `project.v`, so it works for every sweep configuration. Gate-level runs (`make -B GATES=yes`) use the defaults in the `class P` line of `test/test.py`. Each run prints its random seed; rerun with `RANDOM_SEED=<seed>` to repeat it.
 
-`bash scripts/run_sweep.sh` (from the repo root) runs lint, all tests and a Yosys area estimate for every sweep configuration.
-
 ## Hardening
 
 GitHub Actions hardens the design on every push (gds, precheck and gate-level test). Locally:
@@ -109,10 +106,16 @@ git clone https://github.com/TinyTapeout/tt-support-tools tt
 ./tt/tt_tool.py --pdk $PDK --create-user-config
 ./tt/tt_tool.py --pdk $PDK --harden
 ./tt/tt_tool.py --pdk $PDK --print-stats
-python3 scripts/collect_results.py
 ```
 
-`src/config.json` keeps the template settings (including the 60% target placement density) and sets `CLOCK_PERIOD` to 40 ns (25 MHz). Docker must be running for `--harden`; results go to `runs/wokwi/`, and `collect_results.py` gathers the numbers into `report_bundle/results.md`.
+`src/config.json` keeps the template settings (including the 60% target placement density) and sets `CLOCK_PERIOD` to 40 ns (25 MHz). Docker must be running for `--harden`. Results go to `runs/wokwi/` (overwritten on every run):
+
+| What | Where |
+|---|---|
+| GDS | `runs/wokwi/final/gds/` |
+| Metrics | `runs/wokwi/final/metrics.csv` |
+| Synthesis area and cells | `runs/wokwi/*-yosys-synthesis/reports/stat.rpt` |
+| Setup/hold slack per corner | `runs/wokwi/*-openroad-stapostpnr/summary.rpt` |
 
 Utilisation: `U_gross = A_logic / 55,867 µm²` and `U_core = A_logic / A_core` (A_core = 51,967 µm²), where `A_logic` excludes filler, tap, endcap and decap cells. Target: `U_gross ≥ 0.60`.
 
@@ -134,14 +137,14 @@ Setup is signed off at the typical corners, as LibreLane does by default; hold i
 | **Tape-out: 2 neurons × 8, ACCW 16, INT8 storage** | 30,709 | 223 | 55.0% | Hardened |
 | Baseline (ZERO_SKIP 0, INT4_EN 0) | 28,893 | 213 | 51.7% | Hardened |
 | ACCW = 20 | 32,348 | 231 | 57.9% | Feasible |
-| WBITS = 4 | 24,501 | 159 | 43.9% | Feasible |
+| WBITS = 4 | 24,501 | 159 | 43.9% | Fits, but below the 60% target |
 | N_NEUR = 4, WBITS = 4 | 35,323 | 258 | 63.2% | Marginal |
-| N_IN = 16 | 42,964 | 354 | 76.9% | Rejected: too dense to route |
+| N_IN = 16 | 42,964 | 354 | 76.9% | Rejected: exceeds the core after placement |
 | N_NEUR = 4 | 47,383 | 386 | 84.8% | Rejected |
 | N_NEUR = 4, N_IN = 16, ACCW 20, WBITS 4 | 50,555 | 405 | 90.5% | Rejected |
 | First version (4 × 8, parallel MACs) | 121,041 | 551 | 217% | Rejected: larger than the tile |
 
-Placement adds about 25% (timing buffers, clock tree), so the final utilisation is higher than these estimates.
+In the two hardened configurations the final logic area was 26% (tape-out) and 32% (baseline) larger than these estimates (timing buffers, clock tree), so the verdicts scale the other configurations by the same factors.
 
 ### Metrics (RTL simulation)
 
